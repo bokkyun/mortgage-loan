@@ -2,12 +2,12 @@ import { buildHouseholdLoanContext, buildReviewAnswer } from "./household-loan-k
 import { LOAN_REGULATIONS_CHAT_CONTEXT } from "./loan-regulations-context.js";
 
 const OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions";
-/** 텍스트 대화용 무료 모델 (OpenRouter :free). VL 모델은 쓰지 않음 */
-const DEFAULT_MODEL = "openrouter/free";
+/** 대출 상담은 유료 모델. 서류 추출(extract.js)은 무료 비전 모델을 유지한다. */
+const PAID_CHAT_MODEL = "google/gemini-3.1-flash-lite";
+const PAID_CHAT_FALLBACK = "deepseek/deepseek-v4-flash";
 const TEXT_MODEL_FALLBACK = [
   "openrouter/free",
   "google/gemma-3-27b-it:free",
-  "qwen/qwen3-4b:free",
   "meta-llama/llama-3.3-70b-instruct:free",
 ];
 const MAX_OUTPUT_TOKENS = 1800;
@@ -141,21 +141,24 @@ function getProviderOptions(model) {
   };
 }
 
+function isVisionModel(model) {
+  return /vl|vision|nemotron-nano-12b-v2-vl/i.test(String(model || ""));
+}
+
 function resolveTextModels(envModel) {
   const env = String(envModel || "").trim();
-  const candidates = [env, DEFAULT_MODEL, ...TEXT_MODEL_FALLBACK].filter(Boolean);
+  const preferred = env && !isFreeModel(env) && !isVisionModel(env) ? env : PAID_CHAT_MODEL;
+  const candidates = [preferred, PAID_CHAT_FALLBACK, ...TEXT_MODEL_FALLBACK].filter(Boolean);
   const seen = new Set();
   const models = [];
   for (const model of candidates) {
     if (/^openai\//i.test(model)) continue;
-    if (!isFreeModel(model)) continue;
-    // 비전 전용 모델은 채팅에서 제외
-    if (/vl|vision|nemotron-nano-12b-v2-vl/i.test(model)) continue;
+    if (isVisionModel(model)) continue;
     if (seen.has(model)) continue;
     seen.add(model);
     models.push(model);
   }
-  return models.length ? models : [DEFAULT_MODEL];
+  return models.length ? models : [PAID_CHAT_MODEL];
 }
 
 function isRetryableModelError(status, errText) {

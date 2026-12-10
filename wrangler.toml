@@ -4,5 +4,5 @@ pages_build_output_dir = "."
 
 [vars]
 OPENROUTER_MODEL = "nvidia/nemotron-nano-12b-v2-vl:free"
-OPENROUTER_CHAT_MODEL = "openrouter/free"
+OPENROUTER_CHAT_MODEL = "google/gemini-3.1-flash-lite"
 EXTRACT_MAX_JOB_KRW = "70"
