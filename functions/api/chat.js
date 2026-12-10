@@ -1,3 +1,4 @@
+import { buildHouseholdLoanContext, buildReviewAnswer } from "./household-loan-kb.js";
 import { LOAN_REGULATIONS_CHAT_CONTEXT } from "./loan-regulations-context.js";
 
 const OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions";
@@ -9,7 +10,7 @@ const TEXT_MODEL_FALLBACK = [
   "qwen/qwen3-4b:free",
   "meta-llama/llama-3.3-70b-instruct:free",
 ];
-const MAX_OUTPUT_TOKENS = 1200;
+const MAX_OUTPUT_TOKENS = 1800;
 const DEFAULT_SITE_URL = "https://mortgage-loan.uk";
 const MAX_MESSAGES = 24;
 const MAX_MESSAGE_CHARS = 4000;
@@ -83,7 +84,7 @@ const SYSTEM_PROMPT = `당신은 한국 주택자금(디딤돌·버팀목·주�
 - **휴직자**: 휴직 시작일이 속한 연도를 L이라 하면 **(L-2)년·(L-1)년** 소득 서류 필요.
   예) 휴직시작 2025-02-01 → 2023·2024년 / 휴직시작 2024-06-01 → 2022·2023년.
 - **복직 후 3개월 미만**: 휴직자와 동일(휴직 직전 2개년).
-- **복직 후 3개월 이상**: 복직 후 급여 연환산 + 필요 시 휴직 직전 2개년.
+- **복직 후 3개월 이상**: **복직일~현재 급여명세**로 (합계÷개월)×12 연환산. **2023·2024 등 휴직 직전 2개년 원천징수는 요구하지 않음.**
 - 사용자가 서류 연도를 물으면 위 규칙으로 구체적으로 답하세요. intent=docs.
 
 ## 수집 슬롯
@@ -116,9 +117,10 @@ const SYSTEM_PROMPT = `당신은 한국 주택자금(디딤돌·버팀목·주�
 2. 이미 알려진 슬롯을 지우지 말고, 새로 확인된 값만 slots에 넣으세요.
 3. 금액은 원 단위 숫자. 날짜는 YYYY-MM-DD.
 4. 서류 연도·준비 서류 질문이면 intent=docs, 규정이면 qa, 계산이면 calculate, 그 외 collect.
-5. 휴직 시작일이 있으면 필요 소득 연도(L-2, L-1)를 reply에 명시하세요.
+5. 휴직 **중**(복직일 없음)이면 reply에 (L-2)·(L-1)년을 명시. **복직 후 3개월 이상**이면 복직일~현재 급여 연환산만 안내하고 L-2/L-1 원천징수는 **언급·요구하지 마세요**.
 6. 한 메시지에 여러 값이 오면 모두 추출하세요.
 7. 필수 미입력 항목이 있으면 reply 끝에 짧게 안내하세요.
+8. "이번 질문 관련 가계대출 점검자료"가 있으면 LTV·DSR·전입·한도·대환·디딤돌·버팀목 취급·반송서류 질문은 그 발췌만 근거로 답하세요. 발췌에 없는 수치·조항은 만들지 말고 "점검자료에 없어 확인이 필요합니다"라고 하세요. 근거(조항·여정·항목명)를 한 줄 적고, 서류 누락 질문이면 해당 상품 반송 체크리스트를 우선하세요. 이런 답변은 목록으로 정리해도 됩니다.
 
 ${LOAN_REGULATIONS_CHAT_CONTEXT}`;
 
@@ -376,6 +378,7 @@ async function requestChat({ apiKey, siteUrl, model, messages }) {
       "X-Title": "Mortgage Loan Lab Chat",
     },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(12000),
   });
 }
 
@@ -446,10 +449,64 @@ export async function onRequestPost(context) {
           )}`
         : "";
 
-    const messages = [
-      { role: "system", content: SYSTEM_PROMPT + slotHint + guideHint },
-      ...history,
-    ];
+    const userTurns = history.filter((m) => m.role === "user");
+    const latestUser = userTurns.at(-1)?.content || "";
+    const earlierUser = userTurns
+      .slice(-3, -1)
+      .map((m) => m.content)
+      .join("\n");
+    const isFollowUp = /그럼|아까|위에서|방금|이어서|그 ?경우|그건|그건요|그거/.test(latestUser);
+    const reviewQuery = isFollowUp ? `${earlierUser}\n${latestUser}` : latestUser;
+    const directReply = buildReviewAnswer(latestUser);
+    if (directReply) {
+      return jsonResponse({
+        success: true,
+        reply: directReply,
+        slots: {},
+        intent: "qa",
+        usage: { model: "review-rules", tokens: null },
+      });
+    }
+    const reviewContext = buildHouseholdLoanContext(reviewQuery);
+
+    let messages;
+    if (reviewContext) {
+      const legacyHint = /청약|금리우대|금리표|휴직|원천|소득서류|복직/.test(latestUser)
+        ? `
+청약·금리표·휴직 서류 연도만 아래를 쓰고, 나머지 규정은 발췌만 쓰세요.
+- 청약 60회 0.3%p, 120회 0.4%p, 180회 0.5%p
+- 일반 재직 소득서류는 2024년·2025년. 휴직 시작 연도 L이면 (L-2)·(L-1)년. 복직 후 3개월 이상은 복직일 이후 급여를 연환산하고 휴직 직전 원천징수는 요구하지 않습니다.`
+        : "";
+      messages = [
+        {
+          role: "system",
+          content: `당신은 가계대출 점검자료 통합본(2026.12.09)과 상담자료 출력본(2026.12.10)에 적힌 내용만으로 규정 질문에 답하는 한국어 상담 도우미입니다.
+바로 다음 사용자 메시지에 점검자료 발췌가 있습니다. reply는 그 발췌에 적힌 사실만 사용합니다.
+- 발췌에 판단 기준이 있으면 그 기준으로 가능한 경우와 불가한 경우를 나누어 답하세요. 확인이 필요한 항목만 따로 적고, 답변 전체를 확인 필요로 끝내지 마세요.
+- 발췌에 없는 수치, 지역, 기한, 서류, 예외를 일반 지식으로 채우지 마세요.
+- 디딤돌·버팀목 상품 요건과 은행 주담대 규제를 한 답변에 섞지 마세요. 질문과 발췌 제목이 가리키는 쪽만 답하세요.
+- 근거가 되는 조항, 여정, 절 제목을 한 줄 적으세요.
+- 미입력 슬롯 안내나 계산 요청은 이 답변에 붙이지 마세요.
+- 금액이나 날짜가 질문에 있으면 slots에만 넣으세요.${legacyHint}
+JSON만 출력합니다.
+{"reply":"발췌 근거 답변","slots":{},"intent":"qa"}`,
+        },
+        ...history,
+        {
+          role: "user",
+          content: `질문: ${latestUser}
+
+이 질문은 아래 가계대출 점검자료 발췌 안에 있는 내용으로만 답하세요. 발췌 밖 규정은 쓰지 마세요.
+
+${reviewContext}`,
+        },
+      ];
+    } else {
+      messages = [
+        { role: "system", content: SYSTEM_PROMPT + slotHint + guideHint },
+        ...history,
+      ];
+    }
 
     let lastError = null;
     for (const model of models) {
@@ -505,10 +562,14 @@ export async function onRequestPost(context) {
       });
     }
 
-    return jsonResponse(
-      { success: false, error: lastError || "사용 가능한 무료 AI 모델이 없습니다." },
-      502
-    );
+    return jsonResponse({
+      success: true,
+      reply:
+        "지금은 AI 연결이 되지 않아 그 질문에는 답을 만들지 못했습니다. 규제지역, LTV, 전세대출, 디딤돌, 버팀목처럼 점검자료에 있는 내용을 다시 물어 주세요.",
+      slots: {},
+      intent: "qa",
+      usage: { model: "unavailable", tokens: null },
+    });
   } catch (error) {
     const message = error instanceof Error ? error.message : "서버 오류";
     return jsonResponse({ success: false, error: message }, 500);

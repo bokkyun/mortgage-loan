@@ -6,6 +6,7 @@ import {
   emptySlots,
   estimateFromSlots,
   formatDocumentGuideText,
+  isReturnedOver3Months,
   getChecklistItems,
   getIncomeDocumentGuide,
   getLoanProduct,
@@ -13,6 +14,7 @@ import {
   getProductDisplayLabel,
   listMissingRequired,
   mergeSlots,
+  parseDate,
   requiredIncomeYears,
   slotsReadyForIncome,
   slotsToSummary,
@@ -35,14 +37,18 @@ const WELCOME = `안녕하세요. 대출 정보 상담입니다.
 입사일 2020-03-01, 휴직 없음, ${Y_OLD}년 소득 42000000원, ${Y_NEW}년 소득 45000000원, 청약저축 72회, 대출 2억원 30년
 
 휴직이면 휴직 시작일을 알려 주시면 필요 서류 연도를 안내합니다.
-규정 질문도 가능합니다. 예: 「청약 60회면 금리 우대가 얼마인가요?」`;
+규정 질문도 가능합니다. 예: 「청약 60회면 금리 우대가 얼마인가요?」
+가계대출 점검(LTV·전입의무·한도·디딤돌·버팀목 서류)도 질문할 수 있습니다.`;
 
 const FILL_SAMPLES = {
   bulk: `입사일 2020-03-01, 휴직 없음, ${Y_OLD}년 소득 42000000원, ${Y_NEW}년 소득 45000000원, 청약저축 72회, 대출 2억원 30년`,
   leave:
     "입사일 2018-05-10, 휴직시작 2025-02-01, 휴직 중, 2023년 3800만원, 2024년 4000만원, 청약 130회, 대출 1억8천 30년",
   docs: "휴직시작 2024-06-01인데 소득 서류 몇 년도 준비해야 하나요?",
+  returnDocs:
+    "입사일 2012년 8월17일 휴직 2025년1월2일부터 2026년1월2일 이면 소득서류가 어떤게 필요하나요?",
   qa: "청약저축 납입 60회·120회·180회일 때 디딤돌 금리 우대는 각각 얼마인가요?",
+  review: "수도권 규제지역 무주택자가 주택을 살 때 주담대 LTV와 주택가격별 한도를 알려주세요.",
   calc: "지금까지 입력한 값으로 인정소득·금리·DTI·DSR 계산해줘",
 };
 
@@ -207,8 +213,32 @@ function parseLocalSlots(text) {
   const leaveEnd = dateNear(/휴직\s*종료(?:일)?|복직(?:일)?/);
   if (leaveEnd) slots.leaveEndDate = leaveEnd;
 
+  const parseLeavePeriod = () => {
+    const patterns = [
+      /휴직[\s\S]*?(\d{4}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일?)\s*(?:부터|~|－|-)\s*(\d{4}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일?)/,
+      /휴직.{0,50}?(\d{4}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일?).{0,30}?(\d{4}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일?)/,
+    ];
+    for (const re of patterns) {
+      const m = t.match(re);
+      if (!m) continue;
+      const start = normalizeDate(m[1]);
+      const end = normalizeDate(m[2]);
+      if (start && end) return { start, end };
+    }
+    return null;
+  };
+
+  const leavePeriod = parseLeavePeriod();
+  if (leavePeriod) {
+    slots.leaveStartDate = leavePeriod.start;
+    slots.leaveEndDate = leavePeriod.end;
+  }
+
   if (slots.leaveStartDate && slots.leaveEndDate) {
-    slots.employmentStatus = "복직";
+    const end = parseDate(slots.leaveEndDate);
+    const now = new Date();
+    now.setHours(12, 0, 0, 0);
+    slots.employmentStatus = end && end <= now ? "복직" : "휴직";
   } else if (slots.leaveStartDate) {
     slots.employmentStatus = "휴직";
   }
@@ -237,6 +267,14 @@ function parseLocalSlots(text) {
     }
     return null;
   };
+
+  const returnIncome = t.match(
+    /(?:복직\s*후|복직\s*이후)[^\d]{0,20}([0-9][0-9,]{2,})\s*원[^\d]{0,16}(\d{1,2})\s*개월/
+  );
+  if (returnIncome) {
+    slots.receivedIncomeTotal = Number(returnIncome[1].replace(/,/g, ""));
+    slots.monthsWorked = Number(returnIncome[2]);
+  }
 
   const incomeByYear = {};
   for (const year of [2022, 2023, 2024, 2025, 2026]) {
@@ -343,7 +381,11 @@ function renderChat() {
       )}</div></div>`;
     })
     .join("");
-  els.log.scrollTop = els.log.scrollHeight;
+  const pin = () => {
+    els.log.scrollTop = els.log.scrollHeight;
+  };
+  pin();
+  requestAnimationFrame(pin);
 }
 
 function renderDocGuide(guide) {
@@ -735,15 +777,24 @@ async function callChatApi(userText) {
 
   const guide = getIncomeDocumentGuide(state.slots);
 
-  const res = await fetch("/api/chat", {
+  let res;
+  try {
+    res = await fetch("/api/chat", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      messages: history,
+      messages: history.slice(-8),
       slots: state.slots,
       documentGuide: guide,
     }),
+    signal: AbortSignal.timeout(20000),
   });
+  } catch (err) {
+    if (err?.name === "TimeoutError" || err?.name === "AbortError") {
+      throw new Error("응답이 너무 오래 걸려 중단했습니다. 규제·한도·전세·디딤돌·버팀목 질문을 다시 보내 주세요.");
+    }
+    throw err;
+  }
 
   let data;
   try {
@@ -757,27 +808,53 @@ async function callChatApi(userText) {
   return data;
 }
 
-function applySlots(incoming) {
+function applySlots(incoming, { protectLeave } = {}) {
   const cleaned = { ...incoming };
-  if ("leaveStartDate" in incoming && incoming.leaveStartDate == null) {
+  if (protectLeave?.leaveStartDate && (!cleaned.leaveStartDate || cleaned.leaveStartDate == null)) {
+    delete cleaned.leaveStartDate;
+  }
+  if (protectLeave?.leaveEndDate && (!cleaned.leaveEndDate || cleaned.leaveEndDate == null)) {
+    delete cleaned.leaveEndDate;
+  }
+  if ("leaveStartDate" in incoming && incoming.leaveStartDate == null && !protectLeave?.leaveStartDate) {
     state.slots.leaveStartDate = null;
   }
-  if ("leaveEndDate" in incoming && incoming.leaveEndDate == null) {
+  if ("leaveEndDate" in incoming && incoming.leaveEndDate == null && !protectLeave?.leaveEndDate) {
     state.slots.leaveEndDate = null;
   }
   state.slots = mergeSlots(state.slots, cleaned);
-  if (state.slots.leaveStartDate && state.slots.leaveEndDate) {
-    state.slots.employmentStatus = "복직";
-  } else if (state.slots.leaveStartDate) {
-    state.slots.employmentStatus = "휴직";
-  }
+  reconcileLeaveEmploymentStatus();
   refreshEstimate();
   saveChatState();
   renderResult();
 }
 
+function reconcileLeaveEmploymentStatus() {
+  if (!state.slots.leaveStartDate || !state.slots.leaveEndDate) {
+    if (state.slots.leaveStartDate && !state.slots.leaveEndDate) {
+      state.slots.employmentStatus = "휴직";
+    }
+    return;
+  }
+  const end = parseDate(state.slots.leaveEndDate);
+  const now = new Date();
+  now.setHours(12, 0, 0, 0);
+  state.slots.employmentStatus = end && end <= now ? "복직" : "휴직";
+}
+
+function buildDeterministicDocReply(slots) {
+  const guide = getIncomeDocumentGuide(slots);
+  return `${guide.summary}\n\n${formatDocumentGuideText(guide)}`;
+}
+
 function wantsDocGuide(text) {
-  return /서류|몇\s*년|몇년도|준비|무엇을|어떤\s*연|소득\s*증명|원천징수/.test(text);
+  return /서류|소득\s*자료|소득자료|몇\s*년|몇년도|준비|무엇을|뭐가\s*필요|필요한|어떤\s*연|어떤\s*자료|소득\s*증명|원천징수/.test(
+    text
+  );
+}
+
+function hasLocalLeaveRange(local) {
+  return !!(local.leaveStartDate && local.leaveEndDate);
 }
 
 async function handleSend(rawText) {
@@ -789,37 +866,70 @@ async function handleSend(rawText) {
   els.input.value = "";
 
   const local = parseLocalSlots(text);
+  const protectLeave = {
+    leaveStartDate: local.leaveStartDate,
+    leaveEndDate: local.leaveEndDate,
+  };
   if (Object.keys(local).length) applySlots(local);
+
+  const docQuestion = wantsDocGuide(text);
+  const localLeaveDoc =
+    hasLocalLeaveRange(local) &&
+    (docQuestion || /소득|자료|필요|원천|증명/.test(text));
+
+  if (localLeaveDoc || (docQuestion && isReturnedOver3Months(state.slots))) {
+    appendMessage("assistant", buildDeterministicDocReply(state.slots));
+    setBusy(false);
+    return;
+  }
 
   setBusy(true);
   try {
     const data = await callChatApi(text);
     if (data.slots && Object.keys(data.slots).length) {
-      applySlots(data.slots);
+      applySlots(data.slots, { protectLeave });
     } else {
       refreshEstimate();
       renderResult();
     }
 
+    if (local.leaveStartDate) state.slots.leaveStartDate = local.leaveStartDate;
+    if (local.leaveEndDate) state.slots.leaveEndDate = local.leaveEndDate;
+    if (local.employmentStartDate) state.slots.employmentStartDate = local.employmentStartDate;
+    reconcileLeaveEmploymentStatus();
+    refreshEstimate();
+    saveChatState();
+    renderResult();
+
     let reply = data.reply || "확인했습니다.";
     const guide = getIncomeDocumentGuide(state.slots);
     const missing = listMissingRequired(state.slots);
-    if (missing.length && data.intent === "collect") {
-      reply += `\n\n아직 필수 미입력: ${missing.join(", ")}`;
-    }
 
     if (
-      wantsDocGuide(text) ||
-      data.intent === "docs" ||
-      state.slots.leaveStartDate ||
-      local.leaveStartDate
+      isReturnedOver3Months(state.slots) ||
+      localLeaveDoc ||
+      (docQuestion && guide.status === "복직") ||
+      (docQuestion && guide.status === "휴직" && hasLocalLeaveRange(local))
     ) {
-      const guideText = formatDocumentGuideText(guide);
-      if (state.slots.leaveStartDate && /일반 재직/.test(reply)) {
-        reply = reply.replace(/\[?일반 재직[\s\S]*$/m, "").trim();
-        reply += `\n\n${guideText}`;
-      } else if (!/준비 서류|휴직 직전|전전년/.test(reply)) {
-        reply += `\n\n${guideText}`;
+      reply = buildDeterministicDocReply(state.slots);
+    } else {
+      if (missing.length && data.intent === "collect") {
+        reply += `\n\n아직 필수 미입력: ${missing.join(", ")}`;
+      }
+      if (
+        data.intent !== "qa" &&
+        (wantsDocGuide(text) ||
+          data.intent === "docs" ||
+          state.slots.leaveStartDate ||
+          local.leaveStartDate)
+      ) {
+        const guideText = formatDocumentGuideText(guide);
+        if (state.slots.leaveStartDate && /일반 재직/.test(reply)) {
+          reply = reply.replace(/\[?일반 재직[\s\S]*$/m, "").trim();
+          reply += `\n\n${guideText}`;
+        } else if (!/준비 서류|휴직 직전|전전년/.test(reply)) {
+          reply += `\n\n${guideText}`;
+        }
       }
     }
 
@@ -843,16 +953,19 @@ async function handleSend(rawText) {
     const message = err instanceof Error ? err.message : "오류가 발생했습니다.";
     const guide = getIncomeDocumentGuide(state.slots);
 
-    if (wantsDocGuide(text) || local.leaveStartDate || slotsReadyForIncome(state.slots)) {
+    if (wantsDocGuide(text) || localLeaveDoc || local.leaveStartDate || slotsReadyForIncome(state.slots)) {
       refreshEstimate();
       renderResult();
+      const fallbackReply = isReturnedOver3Months(state.slots) || hasLocalLeaveRange(local)
+        ? buildDeterministicDocReply(state.slots)
+        : formatDocumentGuideText(guide);
       appendMessage(
         "assistant",
         `${
           slotsReadyForIncome(state.slots)
             ? `AI 응답에 실패했지만(${message}), 입력값·서류 안내는 반영했습니다.`
             : `AI 응답에 실패했습니다(${message}). 휴직일·연도만으로도 서류 안내는 가능합니다.`
-        }\n\n${formatDocumentGuideText(guide)}`
+        }\n\n${fallbackReply}`
       );
     } else {
       els.globalError.hidden = false;

@@ -111,6 +111,15 @@ export function setIncomeYear(slots, year, amount) {
  */
 export function requiredIncomeYears(slots) {
   const status = inferEmploymentStatus(slots);
+  if (status === "복직" && isReturnedOver3Months(slots)) {
+    return {
+      older: null,
+      newer: null,
+      basis: "return_annualize",
+      leaveYear: parseDate(slots.leaveStartDate)?.getFullYear() ?? null,
+      status,
+    };
+  }
   if (status === "휴직" || status === "복직") {
     const leave = parseDate(slots.leaveStartDate);
     if (leave) {
@@ -136,6 +145,13 @@ export function requiredIncomeYears(slots) {
 function monthsBetween(a, b) {
   if (!a || !b) return 0;
   return (b.getTime() - a.getTime()) / (86400000 * 30);
+}
+
+function isReturnedOver3Months(slots) {
+  if (inferEmploymentStatus(slots) !== "복직") return false;
+  const ret = parseDate(slots.leaveEndDate);
+  if (!ret) return false;
+  return monthsBetween(ret, new Date()) >= 3;
 }
 
 /**
@@ -224,22 +240,24 @@ export function getIncomeDocumentGuide(slots = {}) {
     return {
       status: "복직",
       title: "복직자(복직 후 3개월 이상) — 준비 서류",
-      years: [older, newer],
-      yearLabels: [`휴직 직전 ${older}년`, `휴직 직전 ${newer}년`],
-      summary: `복직 후 3개월 이상입니다. 복직 후 급여(합계÷개월×12)가 기본이며, 복직 후 소득이 부족하면 휴직 직전 ${older}·${newer}년 서류를 씁니다.`,
+      years: [],
+      yearLabels: ["복직일~현재 급여"],
+      summary: `복직 후 약 ${Math.round(monthsAfter)}개월 경과(복직일 ${slots.leaveEndDate}). **복직일부터 현재까지** 급여명세·갑종원천징수로 연환산합니다. 휴직 직전 ${leaveYear - 2}·${leaveYear - 1}년 원천징수는 **제출 대상이 아닙니다**.`,
       documents: [
-        "복직 후 급여명세·갑종원천징수 등 (연환산용)",
-        `${older}년·${newer}년 소득 서류(휴직 직전, 비교·보완용)`,
+        "복직 후 급여명세표(복직일~현재)",
+        "갑종근로소득원천징수영수증(복직 후 수령분)",
         "휴직·복직일이 적힌 재직증명서",
         ...docsCommon,
       ],
       notes: [
-        "복직 후 1년 이하 소득만 있으면 연환산 후 10% 차감(상시소득 입증 시 예외)될 수 있습니다",
+        "인정소득 = (복직 후 수령 합계 ÷ 개월 수) × 12",
+        "1년 이하만 있으면 연환산 후 10% 차감(상시소득 입증 시 예외)",
         `휴직 ${slots.leaveStartDate} ~ 복직 ${slots.leaveEndDate}`,
       ],
-      filled: { [older]: !!haveOlder, [newer]: !!haveNewer },
-      nextHint:
-        "복직 후 수령 합계·개월 수, 또는 휴직 직전 2개년 소득을 입력해 주세요.",
+      filled: {
+        returnIncome: asPositive(slots.receivedIncomeTotal) > 0 && Number(slots.monthsWorked) >= 1,
+      },
+      nextHint: "「복직 후 수령 합계 ○○원, ○개월」처럼 입력해 주세요.",
     };
   }
 
@@ -302,8 +320,13 @@ export function getIncomeDocumentGuide(slots = {}) {
 }
 
 function inferEmploymentStatus(slots) {
-  // 휴직일이 있으면 AI가 넣은 '1년이상재직' 등보다 휴직/복직을 우선
-  if (slots.leaveStartDate && slots.leaveEndDate) return "복직";
+  if (slots.leaveStartDate && slots.leaveEndDate) {
+    const ret = parseDate(slots.leaveEndDate);
+    const now = new Date();
+    now.setHours(12, 0, 0, 0);
+    if (ret && ret <= now) return "복직";
+    return "휴직";
+  }
   if (slots.leaveStartDate) return "휴직";
   if (slots.employmentStatus === "휴직" || slots.employmentStatus === "복직") {
     return slots.employmentStatus;
@@ -368,7 +391,8 @@ function calcRecognizedIncome(slots) {
       return { error: "복직일은 휴직일 이후여야 합니다." };
     }
     const monthsAfter = monthsBetween(ret, new Date());
-    if (monthsAfter < 3 || (!yOlder && !yNewer)) {
+
+    if (monthsAfter < 3) {
       const nested = calcRecognizedIncome({
         ...slots,
         employmentStatus: "휴직",
@@ -378,9 +402,31 @@ function calcRecognizedIncome(slots) {
       return {
         ...nested,
         employmentStatus: status,
-        reason: `복직 후 3개월 미만 또는 복직 후 소득 부족 → 휴직자 기준. ${nested.reason}`,
+        reason: `복직 후 3개월 미만 → 휴직자 기준. ${nested.reason}`,
       };
     }
+
+    const total = asPositive(slots.receivedIncomeTotal);
+    let months = Number(slots.monthsWorked);
+    if (!Number.isFinite(months) || months < 1) {
+      months = Math.max(1, Math.round(monthsAfter));
+    }
+    if (total > 0) {
+      const annualized = (total / months) * 12;
+      const income = hasProof ? annualized : annualized * 0.9;
+      return {
+        income,
+        employmentStatus: status,
+        reason: hasProof
+          ? `복직 후 ${months}개월 급여 연환산: ${Math.round(total).toLocaleString("ko-KR")}원 ÷ ${months}개월 × 12`
+          : `복직 후 연환산 후 10% 차감: ${Math.round(total).toLocaleString("ko-KR")}원 ÷ ${months}개월 × 12`,
+        years,
+      };
+    }
+
+    return {
+      error: `복직 후 3개월 이상: 복직일(${slots.leaveEndDate})~현재 급여명세의 수령 합계·개월 수를 입력해 주세요.`,
+    };
   }
 
   if (status === "1년미만재직") {
@@ -722,14 +768,27 @@ function hasIncomeForYears(slots) {
   const years = requiredIncomeYears(slots);
   const map = normalizeIncomeByYear(slots);
   const status = inferEmploymentStatus(slots);
-  if (status === "1년미만재직") {
+  if (status === "1년미만재직" || isReturnedOver3Months(slots)) {
     return asPositive(slots.receivedIncomeTotal) > 0 && Number(slots.monthsWorked) >= 1;
+  }
+  if (years.basis === "return_annualize") {
+    return asPositive(slots.receivedIncomeTotal) > 0;
   }
   return asPositive(map[years.older]) > 0 || asPositive(map[years.newer]) > 0;
 }
 
 function incomeYearLabels(slots) {
   const years = requiredIncomeYears(slots);
+  if (years.basis === "return_annualize") {
+    return {
+      olderLabel: "복직 후 수령 합계",
+      newerLabel: "복직 후 수령 개월",
+      olderKey: "receivedIncomeTotal",
+      newerKey: "monthsWorked",
+      older: null,
+      newer: null,
+    };
+  }
   return {
     olderLabel: `${years.older}년 소득`,
     newerLabel: `${years.newer}년 소득`,
@@ -749,6 +808,7 @@ export function getChecklistItems(slots = {}) {
   const product = s.loanProduct || "didimdol";
   const map = normalizeIncomeByYear(s);
   const years = incomeYearLabels(s);
+  const yearBasis = requiredIncomeYears(s).basis;
   const status = inferEmploymentStatus(s);
 
   const moneyVal = (n) => (asPositive(n) > 0 ? asPositive(n) : null);
@@ -786,20 +846,30 @@ export function getChecklistItems(slots = {}) {
         key: years.olderKey,
         label: years.olderLabel,
         required: true,
-        filled: asPositive(map[years.older]) > 0 || (status === "1년미만재직" && hasIncomeForYears(s)),
-        value: moneyVal(map[years.older]) || "",
+        filled:
+          yearBasis === "return_annualize"
+            ? asPositive(s.receivedIncomeTotal) > 0
+            : asPositive(map[years.older]) > 0 || (status === "1년미만재직" && hasIncomeForYears(s)),
+        value:
+          yearBasis === "return_annualize"
+            ? moneyVal(s.receivedIncomeTotal) || ""
+            : moneyVal(map[years.older]) || "",
         inputType: "money",
-        placeholder: "예: 42000000",
+        placeholder: yearBasis === "return_annualize" ? "복직 후 수령 합계" : "예: 42000000",
         year: years.older,
       },
       {
         key: years.newerKey,
         label: years.newerLabel,
         required: true,
-        filled: asPositive(map[years.newer]) > 0 || (status === "1년미만재직" && hasIncomeForYears(s)),
-        value: moneyVal(map[years.newer]) || "",
-        inputType: "money",
-        placeholder: "예: 45000000",
+        filled:
+          yearBasis === "return_annualize"
+            ? Number(s.monthsWorked) >= 1
+            : asPositive(map[years.newer]) > 0 || (status === "1년미만재직" && hasIncomeForYears(s)),
+        value:
+          yearBasis === "return_annualize" ? s.monthsWorked || "" : moneyVal(map[years.newer]) || "",
+        inputType: yearBasis === "return_annualize" ? "number" : "money",
+        placeholder: yearBasis === "return_annualize" ? "예: 6" : "예: 45000000",
         year: years.newer,
       },
     ];
@@ -1338,6 +1408,8 @@ export function formatDocumentGuideText(guide) {
 
 export {
   inferEmploymentStatus,
+  isReturnedOver3Months,
+  parseDate,
   paymentCountToSubsidy,
   calcRecognizedIncome,
   getDidimdolBaseRate,
